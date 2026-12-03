@@ -34,7 +34,7 @@ $redirectSeconds = 4;
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title><?= $isSuccess ? 'Payment successful' : 'Payment result' ?> — <?= e($brandName) ?></title>
-    <?php if ($isSuccess && !empty($redirectUrl) && !$awaitingIpn): ?>
+    <?php if (!empty($redirectUrl) && !$awaitingIpn && ($isSuccess || $isFailed)): ?>
         <meta http-equiv="refresh" content="<?= (int)$redirectSeconds ?>;url=<?= e($redirectUrl) ?>">
     <?php endif; ?>
     <meta name="color-scheme" content="light">
@@ -238,16 +238,16 @@ $redirectSeconds = 4;
                 </div>
             </dl>
 
-            <?php if ($isSuccess && ($awaitingIpn || !empty($redirectUrl))): ?>
+            <?php if (($isSuccess && ($awaitingIpn || !empty($redirectUrl))) || ($isFailed && !empty($redirectUrl))): ?>
                 <div class="redirect-block">
                     <p id="redirect-countdown"><?= $awaitingIpn ? 'Preparing your store redirect…' : ('Redirecting to the store in ' . (int)$redirectSeconds . 's …') ?></p>
                     <?php if (!empty($redirectUrl) && !$awaitingIpn): ?>
-                        <a class="btn-primary" id="redirect-now" href="<?= e($redirectUrl) ?>">Redirect now</a>
+                        <a class="btn-primary" id="redirect-now" href="<?= e($redirectUrl) ?>">Return to store</a>
                     <?php else: ?>
-                        <span class="btn-primary" style="opacity:0.7;pointer-events:none" id="redirect-now">Redirect now</span>
+                        <span class="btn-primary" style="opacity:0.7;pointer-events:none" id="redirect-now">Return to store</span>
                     <?php endif; ?>
                 </div>
-            <?php elseif ($tryAgainUrl !== null): ?>
+            <?php elseif ($tryAgainUrl !== null && empty($redirectUrl)): ?>
                 <div class="redirect-block">
                     <a class="btn-primary" href="<?= e($tryAgainUrl) ?>">Try again</a>
                 </div>
@@ -257,7 +257,7 @@ $redirectSeconds = 4;
 
     <p class="secure">Secured by Pride Bazar</p>
 </div>
-<?php if ($isSuccess): ?>
+<?php if ($isSuccess || ($isFailed && !empty($redirectUrl))): ?>
 <script>
 (function () {
     var redirectUrl = <?= json_encode($redirectUrl ?? '', JSON_UNESCAPED_SLASHES) ?>;
@@ -306,7 +306,7 @@ $redirectSeconds = 4;
         return;
     }
 
-    if (!awaiting || !basketId) return;
+    if (!<?= $isSuccess ? 'true' : 'false' ?> || !awaiting || !basketId) return;
 
     var polls = 0;
     var maxPolls = 20;

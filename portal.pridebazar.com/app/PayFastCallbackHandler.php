@@ -80,8 +80,9 @@ class PayFastCallbackHandler
 
         $orderId = (int)$order['id'];
         $hashOk = $this->verifyPayloadHash($payload);
+        $trustReturnFailure = !$hashOk && self::isTrustworthyReturnFailure($payload);
 
-        if ($hashOk) {
+        if ($hashOk || $trustReturnFailure) {
             $result = $this->orders->applyCallback($orderId, $payload, true, false);
             if ($result['success']) {
                 $this->finalizeVerifiedPayment($orderId, (string)($result['status'] ?? ''), 'return');
@@ -105,10 +106,13 @@ class PayFastCallbackHandler
         $merchant = $this->loadMerchantRow((int)($order['merchant_user_id'] ?? 0));
         $homeUrl = $this->merchantHomeUrl($merchant);
         $redirectUrl = null;
+        $showFailed = $display === 'failed'
+            || in_array($dbStatus, ['failed', 'cancelled'], true)
+            || $returnOutcome === 'failed';
         if ($merchant) {
-            if ($dbStatus === 'success') {
+            if ($dbStatus === 'success' || ($display === 'success' && $returnOutcome === 'success')) {
                 $redirectUrl = $this->buildMerchantRedirectUrl($order, $merchant, true);
-            } elseif ($dbStatus === 'failed') {
+            } elseif ($showFailed) {
                 $redirectUrl = $this->buildMerchantRedirectUrl($order, $merchant, false);
             }
         }
@@ -239,6 +243,33 @@ class PayFastCallbackHandler
         }
 
         return 'pending';
+    }
+
+    /**
+     * PayFast cancel/fail returns sometimes omit validation_hash; still persist failed + merchant redirect.
+     *
+     * @param array<string, mixed> $payload
+     */
+    public static function isTrustworthyReturnFailure(array $payload): bool
+    {
+        $basket = trim((string) ($payload['basket_id'] ?? $payload['merchant_reference_id'] ?? ''));
+        if ($basket === '') {
+            return false;
+        }
+        $errCode = trim((string) ($payload['err_code'] ?? ''));
+        if ($errCode !== '' && $errCode !== '000') {
+            return true;
+        }
+        $txn = strtoupper(trim((string) ($payload['transaction_status'] ?? '')));
+        if ($txn === 'FAILED' || str_contains($txn, 'FAIL')) {
+            return true;
+        }
+        $msg = strtoupper(trim((string) ($payload['err_msg'] ?? '')));
+        if (str_contains($msg, 'CANCEL') || str_contains($msg, 'FAIL')) {
+            return true;
+        }
+
+        return false;
     }
 
     /**
