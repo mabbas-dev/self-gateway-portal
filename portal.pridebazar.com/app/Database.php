@@ -37,6 +37,8 @@ class Database
                     $config['password'],
                     $config['options']
                 );
+                // Align MySQL NOW() with PHP (Asia/Karachi in security bootstrap).
+                self::$instance->exec("SET time_zone = '+05:00'");
             } catch (PDOException $e) {
                 // Do not expose sensitive credentials in error
                 error_log('Database connection error: ' . $e->getMessage());

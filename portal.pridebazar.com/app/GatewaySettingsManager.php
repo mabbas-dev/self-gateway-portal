@@ -212,13 +212,19 @@ class GatewaySettingsManager
     }
 
     /**
-     * @return array{success: bool, error?: string}
+     * @param 'customer'|'merchant'|'both' $template
+     * @return array{success: bool, error?: string, message?: string}
      */
-    public function sendSmtpTest(string $toEmail): array
+    public function sendSmtpTest(string $toEmail, string $template = 'customer'): array
     {
         $toEmail = trim($toEmail);
         if ($toEmail === '' || !filter_var($toEmail, FILTER_VALIDATE_EMAIL)) {
             return ['success' => false, 'error' => 'Enter a valid test email address.'];
+        }
+
+        $template = strtolower(trim($template));
+        if (!in_array($template, ['customer', 'merchant', 'both'], true)) {
+            $template = 'customer';
         }
 
         $row = $this->get();
@@ -236,10 +242,7 @@ class GatewaySettingsManager
 
         try {
             $smtp = $this->getSmtpRuntimeConfig(false);
-            $ctx = PaymentSuccessEmailService::buildSamplePreviewContext($brand);
-            $subject = 'Payment successful — ' . $brand;
-            $html = PaymentSuccessEmailTemplate::renderHtml($ctx);
-            $text = PaymentSuccessEmailTemplate::renderText($ctx);
+            $baseCtx = PaymentSuccessEmailService::buildSamplePreviewContext($brand);
 
             $client = new SmtpClient(
                 $smtp['host'],
@@ -248,21 +251,73 @@ class GatewaySettingsManager
                 $smtp['username'],
                 $smtp['password'],
             );
-            $client->send([
-                'to'         => $toEmail,
-                'to_name'    => 'Sample Customer',
-                'subject'    => $subject,
-                'html'       => $html,
-                'text'       => $text,
-                'from_email' => $smtp['from_email'],
-                'from_name'  => $smtp['from_name'] !== '' ? $smtp['from_name'] : $brand,
-                'reply_to'   => $smtp['reply_to'] !== '' ? $smtp['reply_to'] : null,
-            ]);
+
+            $fromName = $smtp['from_name'] !== '' ? $smtp['from_name'] : $brand;
+            $replyTo = $smtp['reply_to'] !== '' ? $smtp['reply_to'] : null;
+            $errors = [];
+            $sent = 0;
+
+            $sendOne = static function (
+                string $audience,
+                string $toName,
+                string $subject
+            ) use ($client, $baseCtx, $toEmail, $smtp, $fromName, $replyTo, &$sent, &$errors): void {
+                $ctx = $baseCtx;
+                $ctx['audience'] = $audience === 'merchant' ? 'merchant' : 'payee';
+                $label = $audience === 'merchant' ? 'Merchant' : 'Customer';
+                try {
+                    $client->send([
+                        'to'         => $toEmail,
+                        'to_name'    => $toName,
+                        'subject'    => $subject,
+                        'html'       => PaymentSuccessEmailTemplate::renderHtml($ctx),
+                        'text'       => PaymentSuccessEmailTemplate::renderText($ctx),
+                        'from_email' => $smtp['from_email'],
+                        'from_name'  => $fromName,
+                        'reply_to'   => $replyTo,
+                    ]);
+                    ++$sent;
+                } catch (\Throwable $e) {
+                    $errors[] = $label . ': ' . $e->getMessage();
+                }
+            };
+
+            if ($template === 'customer' || $template === 'both') {
+                $sendOne(
+                    'payee',
+                    'Sample Customer',
+                    '[Test — Customer] Payment successful — ' . $brand
+                );
+            }
+            if ($template === 'merchant' || $template === 'both') {
+                $sendOne(
+                    'merchant',
+                    $brand,
+                    '[Test — Merchant] Payment received — ' . $brand
+                );
+            }
+
+            if ($sent === 0) {
+                return ['success' => false, 'error' => implode('; ', $errors)];
+            }
+
+            if ($errors !== []) {
+                return [
+                    'success' => true,
+                    'message' => 'Sent ' . $sent . ' test message(s). ' . implode('; ', $errors),
+                ];
+            }
         } catch (\Throwable $e) {
             return ['success' => false, 'error' => $e->getMessage()];
         }
 
-        return ['success' => true];
+        $msg = match ($template) {
+            'merchant' => 'Merchant test email sent.',
+            'both'     => 'Two test emails sent (customer + merchant).',
+            default    => 'Customer test email sent.',
+        };
+
+        return ['success' => true, 'message' => $msg];
     }
 
     public static function maskSmtpPassword(): string

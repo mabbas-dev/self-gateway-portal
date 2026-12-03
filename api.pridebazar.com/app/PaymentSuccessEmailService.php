@@ -7,7 +7,7 @@ namespace App;
 use PDO;
 
 /**
- * Sends customer email when PayFast IPN marks payment as success (if SMTP enabled).
+ * Sends payee + merchant email when payment is success (if SMTP enabled).
  */
 final class PaymentSuccessEmailService
 {
@@ -25,7 +25,7 @@ final class PaymentSuccessEmailService
     }
 
     /**
-     * Called after successful IPN. Safe to call multiple times (idempotent).
+     * Called after successful IPN. Safe to call multiple times (idempotent per recipient).
      */
     public function sendIfEligible(int $orderId, string $trigger = 'ipn'): void
     {
@@ -38,18 +38,28 @@ final class PaymentSuccessEmailService
             return;
         }
 
-        if ((string)($order['status_normalized'] ?? '') !== 'success') {
+        if ((string) ($order['status_normalized'] ?? '') !== 'success') {
             return;
         }
 
-        $status = (string)($order['payment_success_email_status'] ?? 'none');
-        if ($status === 'sent' || $status === 'skipped') {
+        $payeeEmail = self::resolveCustomerEmail($order);
+        $merchantUserId = (int) ($order['merchant_user_id'] ?? 0);
+        $merchant = $merchantUserId > 0 ? $this->fetchMerchant($merchantUserId) : null;
+        $merchantEmail = $merchant ? self::resolveMerchantEmail($merchant) : null;
+
+        $payeeStatus = (string) ($order['payment_success_email_status'] ?? 'none');
+        $merchantStatus = (string) ($order['payment_success_email_merchant_status'] ?? 'none');
+
+        $payeeNeeds = $payeeEmail !== null && !in_array($payeeStatus, ['sent', 'skipped', 'sending'], true);
+        $merchantNeeds = $merchantEmail !== null && !in_array($merchantStatus, ['sent', 'skipped', 'sending'], true);
+
+        if (!$payeeNeeds && !$merchantNeeds) {
             return;
         }
 
-        $recipient = self::resolveCustomerEmail($order);
-        if ($recipient === null) {
-            $this->markStatus($orderId, 'skipped', 'No customer email on order (payee_email / email_address).');
+        if ($payeeEmail === null && $merchantEmail === null) {
+            $this->markPayeeStatus($orderId, 'skipped', 'No payee or merchant email on order.');
+            $this->markMerchantStatus($orderId, 'skipped', null);
 
             return;
         }
@@ -57,19 +67,21 @@ final class PaymentSuccessEmailService
         try {
             $smtp = $this->settings->getSmtpRuntimeConfig();
         } catch (\Throwable $e) {
-            $this->markStatus($orderId, 'failed', $e->getMessage());
+            if ($payeeNeeds) {
+                $this->markPayeeStatus($orderId, 'failed', $e->getMessage());
+            }
+            if ($merchantNeeds) {
+                $this->markMerchantStatus($orderId, 'failed', $e->getMessage());
+            }
 
             return;
         }
 
-        $merchantUserId = (int)($order['merchant_user_id'] ?? 0);
-        $merchant = $merchantUserId > 0 ? $this->fetchMerchant($merchantUserId) : null;
-
-        $brand = trim((string)($order['merchant_brand_name'] ?? ''));
+        $brand = trim((string) ($order['merchant_brand_name'] ?? ''));
         if ($brand === '' && $merchant) {
-            $brand = trim((string)($merchant['brand_name'] ?? ''));
+            $brand = trim((string) ($merchant['brand_name'] ?? ''));
             if ($brand === '') {
-                $brand = trim((string)($merchant['name'] ?? ''));
+                $brand = trim((string) ($merchant['name'] ?? ''));
             }
         }
         if ($brand === '') {
@@ -81,54 +93,92 @@ final class PaymentSuccessEmailService
             $redirectUrl = $this->callbacks->buildMerchantSuccessRedirectUrl($order, $merchant);
         }
 
-        $orderLabel = trim((string)($order['client_order_id'] ?? ''));
+        $orderLabel = trim((string) ($order['client_order_id'] ?? ''));
         if ($orderLabel === '') {
-            $orderLabel = trim((string)($order['basket_id'] ?? ''));
+            $orderLabel = trim((string) ($order['basket_id'] ?? ''));
         }
         if ($orderLabel === '') {
             $orderLabel = '#' . $orderId;
         }
 
-        $amount = trim((string)($order['amount'] ?? ''));
+        $amount = trim((string) ($order['amount'] ?? ''));
         if ($amount === '') {
-            $amount = trim((string)($order['transaction_amount'] ?? ''));
+            $amount = trim((string) ($order['transaction_amount'] ?? ''));
         }
         if ($amount === '') {
             $amount = '—';
         }
 
-        $currency = trim((string)($order['transaction_currency'] ?? 'PKR'));
+        $currency = trim((string) ($order['transaction_currency'] ?? 'PKR'));
 
-        $ctx = self::buildContextFromOrder($order, $brand, $orderLabel, $amount, $currency, $redirectUrl);
+        $baseCtx = self::buildContextFromOrder($order, $brand, $orderLabel, $amount, $currency, $redirectUrl);
+        $customerName = trim((string) ($baseCtx['customer_name'] ?? ''));
 
-        $customerName = trim((string)($ctx['customer_name'] ?? ''));
+        $client = new SmtpClient(
+            $smtp['host'],
+            $smtp['port'],
+            $smtp['encryption'],
+            $smtp['username'],
+            $smtp['password'],
+        );
 
-        $subject = 'Payment successful — ' . $brand;
-        $html = PaymentSuccessEmailTemplate::renderHtml($ctx);
-        $text = PaymentSuccessEmailTemplate::renderText($ctx);
+        $fromEmail = $smtp['from_email'];
+        $fromName = $smtp['from_name'] !== '' ? $smtp['from_name'] : $brand;
+        $replyTo = $smtp['reply_to'] !== '' ? $smtp['reply_to'] : null;
 
-        try {
-            $client = new SmtpClient(
-                $smtp['host'],
-                $smtp['port'],
-                $smtp['encryption'],
-                $smtp['username'],
-                $smtp['password'],
-            );
-            $client->send([
-                'to'         => $recipient,
-                'to_name'    => $customerName,
-                'subject'    => $subject,
-                'html'       => $html,
-                'text'       => $text,
-                'from_email' => $smtp['from_email'],
-                'from_name'  => $smtp['from_name'] !== '' ? $smtp['from_name'] : $brand,
-                'reply_to'   => $smtp['reply_to'] !== '' ? $smtp['reply_to'] : null,
-            ]);
-            $this->markStatus($orderId, 'sent', null);
-        } catch (\Throwable $e) {
-            error_log('Payment success email failed order ' . $orderId . ' (' . $trigger . '): ' . $e->getMessage());
-            $this->markStatus($orderId, 'failed', $e->getMessage());
+        if ($payeeNeeds && !$this->tryClaimPayeeSend($orderId)) {
+            $payeeNeeds = false;
+        }
+
+        if ($merchantNeeds && !$this->tryClaimMerchantSend($orderId)) {
+            $merchantNeeds = false;
+        }
+
+        if (!$payeeNeeds && !$merchantNeeds) {
+            return;
+        }
+
+        if ($payeeNeeds) {
+            $payeeCtx = $baseCtx;
+            $payeeCtx['audience'] = 'payee';
+            try {
+                $client->send([
+                    'to'         => $payeeEmail,
+                    'to_name'    => $customerName,
+                    'subject'    => 'Payment successful — ' . $brand,
+                    'html'       => PaymentSuccessEmailTemplate::renderHtml($payeeCtx),
+                    'text'       => PaymentSuccessEmailTemplate::renderText($payeeCtx),
+                    'from_email' => $fromEmail,
+                    'from_name'  => $fromName,
+                    'reply_to'   => $replyTo,
+                ]);
+                $this->markPayeeStatus($orderId, 'sent', null);
+            } catch (\Throwable $e) {
+                error_log('Payment success email (payee) failed order ' . $orderId . ' (' . $trigger . '): ' . $e->getMessage());
+                $this->markPayeeStatus($orderId, 'failed', $e->getMessage());
+            }
+        }
+
+        if ($merchantNeeds) {
+            $merchantCtx = $baseCtx;
+            $merchantCtx['audience'] = 'merchant';
+            $merchantName = trim((string) ($merchant['name'] ?? $brand));
+            try {
+                $client->send([
+                    'to'         => $merchantEmail,
+                    'to_name'    => $merchantName !== '' ? $merchantName : $brand,
+                    'subject'    => 'Payment received — ' . $brand . ' — ' . $orderLabel,
+                    'html'       => PaymentSuccessEmailTemplate::renderHtml($merchantCtx),
+                    'text'       => PaymentSuccessEmailTemplate::renderText($merchantCtx),
+                    'from_email' => $fromEmail,
+                    'from_name'  => $fromName,
+                    'reply_to'   => $replyTo,
+                ]);
+                $this->markMerchantStatus($orderId, 'sent', null);
+            } catch (\Throwable $e) {
+                error_log('Payment success email (merchant) failed order ' . $orderId . ' (' . $trigger . '): ' . $e->getMessage());
+                $this->markMerchantStatus($orderId, 'failed', $e->getMessage());
+            }
         }
     }
 
@@ -138,14 +188,41 @@ final class PaymentSuccessEmailService
     private function fetchMerchant(int $userId): ?array
     {
         $stmt = $this->db->prepare(
-            'SELECT id, name, brand_name, website_url, success_url, private_key FROM users WHERE id = :id LIMIT 1'
+            'SELECT id, name, brand_name, website_url, success_url, private_key, email FROM users WHERE id = :id LIMIT 1'
         );
         $stmt->execute([':id' => $userId]);
 
         return $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
     }
 
-  private function markStatus(int $orderId, string $status, ?string $error): void
+    /** Only one request (return vs IPN vs admin) may send payee mail per order. */
+    private function tryClaimPayeeSend(int $orderId): bool
+    {
+        $stmt = $this->db->prepare(
+            "UPDATE orders SET payment_success_email_status = 'sending', updated_at = NOW()
+             WHERE id = :id AND payment_success_email_status IN ('none', 'failed')"
+        );
+        $stmt->execute([':id' => $orderId]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    /** Only one request may send merchant mail per order. */
+    private function tryClaimMerchantSend(int $orderId): bool
+    {
+        if (!$this->merchantEmailColumnExists()) {
+            return false;
+        }
+        $stmt = $this->db->prepare(
+            "UPDATE orders SET payment_success_email_merchant_status = 'sending', updated_at = NOW()
+             WHERE id = :id AND payment_success_email_merchant_status IN ('none', 'failed')"
+        );
+        $stmt->execute([':id' => $orderId]);
+
+        return $stmt->rowCount() === 1;
+    }
+
+    private function markPayeeStatus(int $orderId, string $status, ?string $error): void
     {
         $stmt = $this->db->prepare(
             'UPDATE orders SET
@@ -163,13 +240,46 @@ final class PaymentSuccessEmailService
         ]);
     }
 
+    private function markMerchantStatus(int $orderId, string $status, ?string $error): void
+    {
+        if (!$this->merchantEmailColumnExists()) {
+            return;
+        }
+        $stmt = $this->db->prepare(
+            'UPDATE orders SET
+                payment_success_email_merchant_status = :st,
+                payment_success_email_error = COALESCE(:err, payment_success_email_error),
+                updated_at = NOW()
+             WHERE id = :id'
+        );
+        $stmt->execute([
+            ':st'  => $status,
+            ':err' => $error !== null ? substr('Merchant: ' . $error, 0, 500) : null,
+            ':id'  => $orderId,
+        ]);
+    }
+
+    private function merchantEmailColumnExists(): bool
+    {
+        static $exists = null;
+        if ($exists !== null) {
+            return $exists;
+        }
+        $stmt = $this->db->query(
+            "SHOW COLUMNS FROM orders LIKE 'payment_success_email_merchant_status'"
+        );
+        $exists = $stmt !== false && $stmt->fetch() !== false;
+
+        return $exists;
+    }
+
     /**
      * @param array<string, mixed> $order
      */
     public static function resolveCustomerEmail(array $order): ?string
     {
         foreach (['payee_email', 'email_address'] as $key) {
-            $email = trim((string)($order[$key] ?? ''));
+            $email = trim((string) ($order[$key] ?? ''));
             if ($email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL)) {
                 return $email;
             }
@@ -179,16 +289,21 @@ final class PaymentSuccessEmailService
     }
 
     /**
-     * @return array{
-     *   brand_name: string,
-     *   amount: string,
-     *   currency: string,
-     *   order_id: string,
-     *   payment_date: string,
-     *   customer_name: string,
-     *   customer_email: string,
-     *   redirect_url: string|null
-     * }
+     * @param array<string, mixed> $merchant
+     */
+    public static function resolveMerchantEmail(array $merchant): ?string
+    {
+        $email = trim((string) ($merchant['email'] ?? ''));
+        if ($email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            return $email;
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array<string, mixed> $order
+     * @return array<string, mixed>
      */
     public static function buildContextFromOrder(
         array $order,
@@ -198,67 +313,64 @@ final class PaymentSuccessEmailService
         string $currency,
         ?string $redirectUrl,
     ): array {
-        $customerName = trim((string)($order['payee_name'] ?? ''));
+        $customerName = trim((string) ($order['payee_name'] ?? ''));
         if ($customerName === '') {
-            $customerName = trim((string)($order['customer_name'] ?? ''));
+            $customerName = trim((string) ($order['customer_name'] ?? ''));
         }
 
-        $customerEmail = trim((string)($order['payee_email'] ?? ''));
+        $customerEmail = trim((string) ($order['payee_email'] ?? ''));
         if ($customerEmail === '') {
-            $customerEmail = trim((string)($order['email_address'] ?? ''));
+            $customerEmail = trim((string) ($order['email_address'] ?? ''));
         }
 
-        $paymentDate = trim((string)($order['payment_datetime'] ?? ''));
+        $whatsapp = trim((string) ($order['payee_phone'] ?? ''));
+        if ($whatsapp === '') {
+            $whatsapp = trim((string) ($order['mobile_no'] ?? ''));
+        }
+
+        $paymentDate = trim((string) ($order['payment_datetime'] ?? ''));
         if ($paymentDate === '') {
             $paymentDate = date('Y-m-d H:i:s');
         }
 
         return [
-            'brand_name'      => $brand,
-            'amount'          => $amount,
-            'currency'        => $currency,
-            'order_id'        => $orderId,
-            'payment_date'    => $paymentDate,
-            'customer_name'   => $customerName !== '' ? $customerName : '—',
-            'customer_email'  => $customerEmail !== '' ? $customerEmail : '—',
-            'redirect_url'    => $redirectUrl,
+            'brand_name'         => $brand,
+            'amount'             => $amount,
+            'currency'           => $currency,
+            'order_id'           => $orderId,
+            'payment_date'       => $paymentDate,
+            'customer_name'      => $customerName !== '' ? $customerName : '—',
+            'customer_email'     => $customerEmail !== '' ? $customerEmail : '—',
+            'customer_whatsapp'  => $whatsapp !== '' ? $whatsapp : '—',
+            'redirect_url'       => $redirectUrl,
+            'audience'           => 'payee',
         ];
     }
 
     /**
-     * Same layout as a live payment-success email (sample data for admin SMTP test).
-     *
-     * @return array{
-     *   brand_name: string,
-     *   amount: string,
-     *   currency: string,
-     *   order_id: string,
-     *   payment_date: string,
-     *   customer_name: string,
-     *   customer_email: string,
-     *   redirect_url: string|null
-     * }
+     * @return array<string, mixed>
      */
     public static function buildSamplePreviewContext(string $brandName): array
     {
         $brand = trim($brandName) !== '' ? trim($brandName) : 'Your Store';
         $order = [
-            'client_order_id'    => 'ORDER-PREVIEW-1001',
-            'basket_id'          => 'basket_preview_demo',
-            'transaction_id'     => 'TXN-PREVIEW',
-            'payment_datetime'   => date('Y-m-d H:i:s'),
-            'payee_name'         => 'Sample Customer',
-            'payee_email'        => 'customer@example.com',
-            'amount'             => '1500.00',
+            'client_order_id'      => 'ORDER-PREVIEW-1001',
+            'basket_id'            => 'basket_preview_demo',
+            'transaction_id'       => 'TXN-PREVIEW',
+            'payment_datetime'     => date('Y-m-d H:i:s'),
+            'payee_name'           => 'Sample Customer',
+            'payee_email'          => 'customer@example.com',
+            'payee_phone'          => '03001234567',
+            'amount'               => '1500.00',
             'transaction_currency' => 'PKR',
         ];
 
         $params = [
-            'client_order_id' => (string)$order['client_order_id'],
-            'basket_id'       => (string)$order['basket_id'],
-            'amount'          => (string)$order['amount'],
+            'client_order_id' => (string) $order['client_order_id'],
+            'basket_id'       => (string) $order['basket_id'],
+            'amount'          => (string) $order['amount'],
             'status'          => 'success',
-            'transaction_id'  => (string)$order['transaction_id'],
+            'transaction_id'  => (string) $order['transaction_id'],
             'err_code'        => '',
             'err_msg'         => '',
             'signature'       => 'preview_signature',
@@ -269,9 +381,9 @@ final class PaymentSuccessEmailService
         return self::buildContextFromOrder(
             $order,
             $brand,
-            (string)$order['client_order_id'],
-            (string)$order['amount'],
-            (string)$order['transaction_currency'],
+            (string) $order['client_order_id'],
+            (string) $order['amount'],
+            (string) $order['transaction_currency'],
             $redirectUrl,
         );
     }

@@ -25,7 +25,7 @@ $enc = (string)($gatewaySettings['smtp_encryption'] ?? 'tls');
                     <h2 class="text-base font-semibold text-slate-900">When emails are sent</h2>
                     <p class="mt-1 text-xs text-slate-500 leading-relaxed">
                         Only when PayFast sends a <strong>successful</strong> payment callback (IPN). Failed payments are not emailed.
-                        The customer receives a merchant-branded message with amount, order details, and the full signed link to your merchant’s configured <strong>Success URL</strong>.
+                        The <strong>customer (payee)</strong> gets the receipt with dispute WhatsApp button; the <strong>merchant</strong> gets the same order details without that button.
                     </p>
                 </div>
             </div>
@@ -108,10 +108,18 @@ $enc = (string)($gatewaySettings['smtp_encryption'] ?? 'tls');
                 <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
                 <div class="p-4 sm:p-6 border-b border-slate-100">
                     <h2 class="text-base font-semibold text-slate-900">Send test email</h2>
-                    <p class="mt-1 text-xs text-slate-500">Sends the <strong>same payment-success template</strong> as live orders (sample amount, order fields, and demo success link). Save SMTP first if you changed host or password. Enable sending is only required for real PayFast callbacks — not for this preview.</p>
+                    <p class="mt-1 text-xs text-slate-500">Pick which live template to preview, then send to your inbox. Save SMTP first if you changed host or password.</p>
                 </div>
                 <div class="p-4 sm:p-6 flex flex-col sm:flex-row gap-3 sm:items-end">
-                    <div class="flex-1">
+                    <div class="flex-1 min-w-0">
+                        <label class="block text-xs font-medium text-slate-700 mb-1.5">Template</label>
+                        <select name="test_template" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
+                            <option value="customer">Customer (payee) — with dispute WhatsApp button</option>
+                            <option value="merchant">Merchant — order notification, no dispute button</option>
+                            <option value="both">Both templates</option>
+                        </select>
+                    </div>
+                    <div class="flex-1 min-w-0">
                         <label class="block text-xs font-medium text-slate-700 mb-1.5">Test recipient</label>
                         <input name="test_email" type="email" required placeholder="you@example.com"
                                class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">

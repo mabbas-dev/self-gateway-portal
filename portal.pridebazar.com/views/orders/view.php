@@ -206,10 +206,19 @@ $dl = static function (string $label, mixed $val): void {
                     $dl('Last callback at', $order['merchant_callback_last_at'] ?? null);
                     $dl('Last callback error', $order['merchant_callback_last_error'] ?? null);
                     $dl('Customer success email', (string)($order['payment_success_email_status'] ?? 'none'));
+                    $dl('Merchant success email', (string)($order['payment_success_email_merchant_status'] ?? 'none'));
                     $dl('Email sent at', $order['payment_success_email_sent_at'] ?? null);
                     $dl('Email error', $order['payment_success_email_error'] ?? null);
                     ?>
                 </dl>
+                <?php if (($order['status_normalized'] ?? '') === 'success'): ?>
+                <form method="post" action="/admin/orders/resend-payment-emails" class="pt-2 flex flex-wrap items-center gap-3">
+                    <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
+                    <input type="hidden" name="order_id" value="<?= (int)$order['id'] ?>">
+                    <button type="submit" class="text-xs px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 font-medium">Resend payment emails</button>
+                    <span class="text-[10px] text-slate-500">Only missing customer or merchant copies are sent.</span>
+                </form>
+                <?php endif; ?>
                 <?php if ($showSendCallback): ?>
                 <form method="post" action="/admin/orders/resend-callback" class="pt-2 flex flex-wrap items-center gap-3">
                     <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">

@@ -61,13 +61,29 @@ class MerchantCallbackDispatcher
             return ['success' => true, 'skipped' => true];
         }
 
-        if (!in_array((string)($order['status_normalized'] ?? ''), ['success', 'failed'], true)) {
+        if (!in_array((string) ($order['status_normalized'] ?? ''), ['success', 'failed'], true)) {
+            $this->db->prepare(
+                'UPDATE orders SET merchant_callback_last_error = :err,
+                    merchant_callback_next_retry_at = DATE_ADD(NOW(), INTERVAL 30 SECOND),
+                    updated_at = NOW()
+                 WHERE id = :id'
+            )->execute([
+                ':err' => 'Order is not in a final payment state.',
+                ':id'  => $orderId,
+            ]);
+
             return ['success' => false, 'error' => 'Order is not in a final payment state.'];
         }
 
-        if ($triggeredBy !== 'manual' && $this->isRetryWindowExpired($order)) {
-            $this->closeRetryWindow($orderId, 'Retry window ended (30 minutes after payment). Use Send callback to try again.');
-            return ['success' => false, 'error' => 'Retry window ended.'];
+        $attemptsSoFar = (int)($order['merchant_callback_attempts'] ?? 0);
+        if ($triggeredBy !== 'manual' && $this->isRetryWindowExpired($orderId)) {
+            if ($attemptsSoFar === 0) {
+                $this->refreshRetryWindow($orderId);
+                $order = $this->orders->getById($orderId) ?? $order;
+            } else {
+                $this->closeRetryWindow($orderId, 'Retry window ended (30 minutes after payment). Use Send callback to try again.');
+                return ['success' => false, 'error' => 'Retry window ended.'];
+            }
         }
 
         $payload = $this->buildPayload($order);
@@ -145,17 +161,43 @@ class MerchantCallbackDispatcher
     public function queueAfterPayment(int $orderId): void
     {
         $order = $this->orders->getById($orderId);
-        if (!$order || ($order['merchant_callback_status'] ?? '') === 'success') {
+        if (!$order || (string) ($order['merchant_callback_status'] ?? '') === 'success') {
             return;
         }
 
+        $order = $this->orders->getById($orderId) ?? $order;
+        $paymentStatus = (string) ($order['status_normalized'] ?? '');
+        $attempts = (int)($order['merchant_callback_attempts'] ?? 0);
+        $paymentFinal = in_array($paymentStatus, ['success', 'failed'], true);
+        $windowSql = ($paymentFinal && $attempts === 0)
+            ? 'NOW()'
+            : 'COALESCE(merchant_callback_window_started_at, NOW())';
+
         $this->db->prepare(
             "UPDATE orders SET merchant_callback_status = 'pending',
-                merchant_callback_window_started_at = NOW(),
+                merchant_callback_window_started_at = {$windowSql},
                 merchant_callback_next_retry_at = NOW(),
+                merchant_callback_last_error = IF(:final = 1 AND :att = 0, NULL, merchant_callback_last_error),
                 updated_at = NOW()
              WHERE id = :id"
-        )->execute([':id' => $orderId]);
+        )->execute([
+            ':id'    => $orderId,
+            ':final' => $paymentFinal ? 1 : 0,
+            ':att'   => $attempts,
+        ]);
+
+        $order = $this->orders->getById($orderId) ?? $order;
+        $paymentStatus = (string) ($order['status_normalized'] ?? '');
+        if (!in_array($paymentStatus, ['success', 'failed'], true)) {
+            $this->db->prepare(
+                "UPDATE orders SET merchant_callback_next_retry_at = DATE_ADD(NOW(), INTERVAL 15 SECOND),
+                    merchant_callback_last_error = 'Waiting for final payment status',
+                    updated_at = NOW()
+                 WHERE id = :id"
+            )->execute([':id' => $orderId]);
+
+            return;
+        }
 
         $this->dispatchForOrder($orderId, 'auto');
     }
@@ -294,17 +336,28 @@ class MerchantCallbackDispatcher
         )->execute([':r' => substr($reason, 0, 500), ':id' => $orderId]);
     }
 
-    /**
-     * @param array<string, mixed> $order
-     */
-    private function isRetryWindowExpired(array $order): bool
+    private function isRetryWindowExpired(int $orderId): bool
     {
-        $startedTs = $this->windowStartTimestamp($order);
-        if ($startedTs <= 0) {
-            return false;
-        }
+        $stmt = $this->db->prepare(
+            'SELECT merchant_callback_window_started_at IS NOT NULL
+                AND merchant_callback_window_started_at < DATE_SUB(NOW(), INTERVAL ' . self::RETRY_WINDOW_SECONDS . ' SECOND)
+             FROM orders WHERE id = :id LIMIT 1'
+        );
+        $stmt->execute([':id' => $orderId]);
+        $row = $stmt->fetchColumn();
 
-        return time() > $startedTs + self::RETRY_WINDOW_SECONDS;
+        return $row === 1 || $row === '1' || $row === true;
+    }
+
+    private function refreshRetryWindow(int $orderId): void
+    {
+        $this->db->prepare(
+            'UPDATE orders SET merchant_callback_window_started_at = NOW(),
+                merchant_callback_next_retry_at = NOW(),
+                merchant_callback_status = IF(merchant_callback_status = \'success\', merchant_callback_status, \'pending\'),
+                updated_at = NOW()
+             WHERE id = :id'
+        )->execute([':id' => $orderId]);
     }
 
     /**
@@ -312,13 +365,17 @@ class MerchantCallbackDispatcher
      */
     private function windowStartTimestamp(array $order): int
     {
-        $raw = $order['merchant_callback_window_started_at'] ?? null;
-        if ($raw === null || $raw === '') {
+        $orderId = (int)($order['id'] ?? 0);
+        if ($orderId <= 0) {
             return 0;
         }
-        $ts = strtotime((string)$raw);
+        $stmt = $this->db->prepare(
+            'SELECT UNIX_TIMESTAMP(merchant_callback_window_started_at) FROM orders WHERE id = :id LIMIT 1'
+        );
+        $stmt->execute([':id' => $orderId]);
+        $ts = $stmt->fetchColumn();
 
-        return $ts !== false ? $ts : 0;
+        return is_numeric($ts) ? (int)$ts : 0;
     }
 
     private function logAttempt(

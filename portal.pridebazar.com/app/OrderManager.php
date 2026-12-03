@@ -229,6 +229,14 @@ class OrderManager
             return ['success' => false, 'error' => 'No update was applied.'];
         }
 
+        if (in_array($newStatus, ['success', 'failed'], true)) {
+            try {
+                (new MerchantCallbackDispatcher())->queueAfterPayment($orderId);
+            } catch (\Throwable $e) {
+                error_log('queueAfterPayment after manual status failed for order ' . $orderId . ': ' . $e->getMessage());
+            }
+        }
+
         return ['success' => true];
     }
 
@@ -394,6 +402,14 @@ class OrderManager
         $sql = 'UPDATE orders SET ' . implode(', ', $sets) . ' WHERE id = :id';
         $stmt = $this->db->prepare($sql);
         $stmt->execute($params);
+
+        if ($hashVerified === true && in_array($newStatus, ['success', 'failed'], true)) {
+            try {
+                (new MerchantCallbackDispatcher())->queueAfterPayment($orderId);
+            } catch (\Throwable $e) {
+                error_log('queueAfterPayment after PayFast applyCallback failed for order ' . $orderId . ': ' . $e->getMessage());
+            }
+        }
 
         return ['success' => true, 'status' => $newStatus];
     }

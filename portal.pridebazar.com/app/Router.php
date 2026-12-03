@@ -302,6 +302,10 @@ class Router
                 $this->handleAdminResendCallbackPost();
                 return;
             }
+            if ($uri === '/admin/orders/resend-payment-emails' && $method === 'POST') {
+                $this->handleAdminResendPaymentEmailsPost();
+                return;
+            }
         }
 
         // 5. 404 Fallback
@@ -769,9 +773,12 @@ class Router
         }
 
         $manager = new GatewaySettingsManager();
-        $result = $manager->sendSmtpTest(trim((string)($_POST['test_email'] ?? '')));
+        $result = $manager->sendSmtpTest(
+            trim((string)($_POST['test_email'] ?? '')),
+            (string)($_POST['test_template'] ?? 'customer')
+        );
         if ($result['success']) {
-            $_SESSION['flash_success'] = 'Test email sent. Check the inbox (and spam folder).';
+            $_SESSION['flash_success'] = $result['message'] ?? 'Test emails sent. Check the inbox (and spam folder).';
         } else {
             $_SESSION['flash_error'] = $result['error'] ?? 'Test email failed.';
         }
@@ -874,6 +881,36 @@ class Router
             $_SESSION['flash_error'] = $result['error'] ?? 'Callback failed.';
         }
         $this->redirect($redirect);
+    }
+
+    private function handleAdminResendPaymentEmailsPost(): void
+    {
+        $token = $_POST['csrf_token'] ?? '';
+        if (!verify_csrf_token($token)) {
+            $_SESSION['flash_error'] = 'Invalid security token.';
+            $this->redirect('/admin/orders');
+            return;
+        }
+        $orderId = (int) ($_POST['order_id'] ?? 0);
+        if ($orderId <= 0) {
+            $_SESSION['flash_error'] = 'Invalid order.';
+            $this->redirect('/admin/orders');
+            return;
+        }
+        $order = (new OrderManager())->getById($orderId);
+        if (!$order) {
+            $_SESSION['flash_error'] = 'Order not found.';
+            $this->redirect('/admin/orders');
+            return;
+        }
+        if ((string) ($order['status_normalized'] ?? '') !== 'success') {
+            $_SESSION['flash_error'] = 'Payment emails can only be resent for successful payments.';
+            $this->redirect('/admin/orders/view?id=' . $orderId);
+            return;
+        }
+        (new PaymentSuccessEmailService())->sendIfEligible($orderId, 'manual');
+        $_SESSION['flash_success'] = 'Payment email job run (sends only missing customer or merchant messages).';
+        $this->redirect('/admin/orders/view?id=' . $orderId);
     }
 
     private function renderPaymentFeeSelectorView(array $user): void
