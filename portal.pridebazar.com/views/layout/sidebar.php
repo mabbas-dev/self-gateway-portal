@@ -13,6 +13,7 @@ $isRefunds = str_starts_with($currentUri, '/admin/refunds');
 $isOrderList = ($currentUri === '/admin/orders');
 $isPaymentFeeSelector = ($currentUri === '/admin/orders/payment-fees');
 $isManualOrderUpdate = ($currentUri === '/admin/orders/manual-update');
+$isCallbackTest = ($currentUri === '/admin/orders/callback-test');
 $isSettlements = str_starts_with($currentUri, '/admin/settlements');
 $isSettlementsPending = ($currentUri === '/admin/settlements/pending');
 $isSettlementsStatements = ($currentUri === '/admin/settlements/statements');
@@ -110,6 +111,11 @@ $isSettings = $isSettingsPassword || $isPaymentTypes || $isGatewaySettings || $i
                                onclick="if (window.innerWidth < 1024) closeSidebar();"
                                class="flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors <?= $isManualOrderUpdate ? 'text-slate-950 bg-slate-50 font-semibold' : 'text-slate-600 hover:text-slate-950 hover:bg-slate-50' ?>">
                                 <span>Manual update</span>
+                            </a>
+                            <a href="/admin/orders/callback-test"
+                               onclick="if (window.innerWidth < 1024) closeSidebar();"
+                               class="flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors <?= $isCallbackTest ? 'text-slate-950 bg-slate-50 font-semibold' : 'text-slate-600 hover:text-slate-950 hover:bg-slate-50' ?>">
+                                <span>Callback test</span>
                             </a>
                             <a href="/admin/settlements/pending"
                                onclick="if (window.innerWidth < 1024) closeSidebar();"

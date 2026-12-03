@@ -209,6 +209,15 @@ class Router
                 return;
             }
 
+            if ($uri === '/admin/orders/callback-test') {
+                if ($method === 'POST') {
+                    $this->handleCallbackTestPost();
+                } else {
+                    $this->renderCallbackTestView($user);
+                }
+                return;
+            }
+
             if ($uri === '/admin/settlements/pending') {
                 if ($method === 'POST') {
                     $this->handleSettlementRecordPost();
@@ -1019,6 +1028,100 @@ class Router
         unset($_SESSION['flash_success'], $_SESSION['flash_error']);
 
         require __DIR__ . '/../views/orders/manual-update.php';
+    }
+
+    private function renderCallbackTestView(array $user): void
+    {
+        $orderManager = new OrderManager();
+        $lookup = sanitize_query_string($_GET['lookup'] ?? '', 120);
+        $order = null;
+        $merchant = null;
+        $callbackLogs = [];
+        $lookupNotFound = false;
+
+        if ($lookup !== '') {
+            $order = $orderManager->findOrderByLookup($lookup);
+            $lookupNotFound = $order === null;
+            if ($order !== null) {
+                $callbackLogs = $orderManager->getMerchantCallbackLogs((int) $order['id']);
+                $merchantUserId = (int) ($order['merchant_user_id'] ?? 0);
+                if ($merchantUserId > 0) {
+                    $merchant = (new UserManager())->getById($merchantUserId);
+                }
+            }
+        }
+
+        $lastDispatch = $_SESSION['callback_test_last'] ?? null;
+        unset($_SESSION['callback_test_last']);
+
+        $success = $_SESSION['flash_success'] ?? null;
+        $error = $_SESSION['flash_error'] ?? null;
+        unset($_SESSION['flash_success'], $_SESSION['flash_error']);
+
+        require __DIR__ . '/../views/orders/callback-test.php';
+    }
+
+    private function handleCallbackTestPost(): void
+    {
+        $token = $_POST['csrf_token'] ?? '';
+        $lookup = sanitize_query_string($_POST['lookup'] ?? '', 120);
+        $redirect = '/admin/orders/callback-test' . ($lookup !== '' ? '?lookup=' . urlencode($lookup) : '');
+
+        if (!verify_csrf_token($token)) {
+            $_SESSION['flash_error'] = 'Invalid or expired security token.';
+            $this->redirect($redirect);
+            return;
+        }
+
+        $orderId = (int) ($_POST['order_id'] ?? 0);
+        $action = sanitize_enum((string) ($_POST['action'] ?? ''), ['send_callback', 'send_emails']);
+
+        if ($orderId <= 0 || $action === '') {
+            $_SESSION['flash_error'] = 'Invalid request.';
+            $this->redirect($redirect);
+            return;
+        }
+
+        $order = (new OrderManager())->getById($orderId);
+        if (!$order) {
+            $_SESSION['flash_error'] = 'Order not found.';
+            $this->redirect($redirect);
+            return;
+        }
+
+        if ($action === 'send_emails') {
+            if ((string) ($order['status_normalized'] ?? '') !== 'success') {
+                $_SESSION['flash_error'] = 'Payment emails can only be resent for successful payments.';
+                $this->redirect($redirect);
+                return;
+            }
+            (new PaymentSuccessEmailService())->sendIfEligible($orderId, 'manual');
+            $_SESSION['flash_success'] = 'Payment email job run (sends only missing customer or merchant messages).';
+            $this->redirect($redirect);
+            return;
+        }
+
+        $status = (string) ($order['status_normalized'] ?? '');
+        if (!in_array($status, ['success', 'failed'], true)) {
+            $_SESSION['flash_error'] = 'Merchant callback requires final status success or failed in the database.';
+            $this->redirect($redirect);
+            return;
+        }
+
+        $dispatcher = new MerchantCallbackDispatcher();
+        $dispatcher->beginManualResendWindow($orderId);
+        $result = $dispatcher->dispatchForOrder($orderId, 'manual');
+        $_SESSION['callback_test_last'] = $result;
+
+        if ($result['success']) {
+            $_SESSION['flash_success'] = !empty($result['skipped'])
+                ? 'Merchant callback skipped (no URL configured).'
+                : 'Merchant callback sent.';
+        } else {
+            $_SESSION['flash_error'] = $result['error'] ?? 'Callback failed.';
+        }
+
+        $this->redirect($redirect);
     }
 
     private function handleManualOrderUpdatePost(): void
