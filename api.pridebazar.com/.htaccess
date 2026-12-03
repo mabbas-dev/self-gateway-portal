@@ -1,0 +1,38 @@
+# API host (api.pridebazar.com)
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteBase /
+
+    Options -Indexes
+
+    RewriteRule ^\.(?!well-known/) - [F]
+    RewriteRule ^config/ - [F]
+    RewriteRule ^app/ - [F]
+    RewriteRule ^views/ - [F]
+    RewriteRule ^database/ - [F]
+    RewriteRule ^cron/ - [F]
+    RewriteRule ^(setup\.php|portal-index\.php|test-payment-api\.php)$ - [F,L]
+
+    RewriteCond %{REQUEST_FILENAME} -f [OR]
+    RewriteCond %{REQUEST_FILENAME} -d
+    RewriteRule ^ - [L]
+
+    RewriteRule ^(.*)$ index.php [QSA,L]
+</IfModule>
+
+<IfModule mod_authz_core.c>
+    <FilesMatch "\.(log|txt|key|env|pdf)$">
+        Require all denied
+    </FilesMatch>
+</IfModule>
+
+<IfModule !mod_authz_core.c>
+    <FilesMatch "\.(log|txt|key|env|pdf)$">
+        Order deny,allow
+        Deny from all
+    </FilesMatch>
+</IfModule>
+
+<IfModule !mod_rewrite.c>
+    ErrorDocument 404 /index.php
+</IfModule>

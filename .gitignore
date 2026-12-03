@@ -1,0 +1,27 @@
+# Production-only on GitHub — do not track local development source
+
+/app/
+/views/
+/user-login/
+/database/
+/cron/
+/docs/
+/deploy/
+/ops/
+/config/
+
+.DS_Store
+error.log
+*.log
+
+Merchant_Integration_Guide.pdf
+/index.php
+/portal-index.php
+/setup.php
+/.htaccess
+
+# Secrets (never commit)
+**/production.env.php
+**/gateway.key
+deploy/mabbas-dev-test/config.php
+deploy/mabbas-dev-test/raw.json
