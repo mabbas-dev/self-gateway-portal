@@ -36,6 +36,8 @@ final class PaymentSuccessEmailService
             return;
         }
 
+        $manual = $trigger === 'manual';
+
         $order = $this->orders->getById($orderId);
         if (!$order) {
             return;
@@ -49,6 +51,11 @@ final class PaymentSuccessEmailService
         $merchantUserId = (int) ($order['merchant_user_id'] ?? 0);
         $merchant = $merchantUserId > 0 ? $this->fetchMerchant($merchantUserId) : null;
         $merchantEmail = $merchant ? self::resolveMerchantEmail($merchant) : null;
+
+        if ($manual && $merchantEmail !== null && self::normalizeEmailStatus($order['payment_success_email_merchant_status'] ?? 'none') === 'sent') {
+            $this->markMerchantStatus($orderId, 'none', null);
+            $order = $this->orders->getById($orderId) ?? $order;
+        }
 
         $payeeStatus = self::normalizeEmailStatus($order['payment_success_email_status'] ?? 'none');
         $merchantStatus = self::normalizeEmailStatus($order['payment_success_email_merchant_status'] ?? 'none');
@@ -86,21 +93,13 @@ final class PaymentSuccessEmailService
                 return;
             }
 
-            // One row update per recipient — survives duplicate IPN/return without relying on mark after SMTP.
-            $payeeClaimed = $payeeNeeds && $this->tryClaimEmailSlot($orderId, self::PAYEE_STATUS_COLUMN);
-            $merchantClaimed = $merchantNeeds && $this->tryClaimEmailSlot($orderId, self::MERCHANT_STATUS_COLUMN);
-
-            if (!$payeeClaimed && !$merchantClaimed) {
-                return;
-            }
-
             try {
                 $smtp = $this->settings->getSmtpRuntimeConfig();
             } catch (\Throwable $e) {
-                if ($payeeClaimed) {
+                if ($payeeNeeds) {
                     $this->markPayeeStatus($orderId, 'failed', $e->getMessage());
                 }
-                if ($merchantClaimed) {
+                if ($merchantNeeds) {
                     $this->markMerchantStatus($orderId, 'failed', $e->getMessage());
                 }
 
@@ -156,48 +155,35 @@ final class PaymentSuccessEmailService
         $fromName = $smtp['from_name'] !== '' ? $smtp['from_name'] : $brand;
         $replyTo = $smtp['reply_to'] !== '' ? $smtp['reply_to'] : null;
 
-        if ($payeeClaimed) {
-            $payeeCtx = $baseCtx;
-            $payeeCtx['audience'] = 'payee';
-            try {
-                $client->send([
-                    'to'         => $payeeEmail,
-                    'to_name'    => $customerName,
-                    'subject'    => 'Payment successful — ' . $brand,
-                    'html'       => PaymentSuccessEmailTemplate::renderHtml($payeeCtx),
-                    'text'       => PaymentSuccessEmailTemplate::renderText($payeeCtx),
-                    'from_email' => $fromEmail,
-                    'from_name'  => $fromName,
-                    'reply_to'   => $replyTo,
-                ]);
-                $this->markPayeeStatus($orderId, 'sent', null);
-            } catch (\Throwable $e) {
-                error_log('Payment success email (payee) failed order ' . $orderId . ' (' . $trigger . '): ' . $e->getMessage());
-                $this->markPayeeStatus($orderId, 'failed', $e->getMessage());
-            }
+        if ($payeeNeeds) {
+            $this->sendPayeeSuccessEmail(
+                $orderId,
+                $trigger,
+                $client,
+                $payeeEmail,
+                $customerName,
+                $brand,
+                $fromEmail,
+                $fromName,
+                $replyTo,
+                $baseCtx,
+            );
         }
 
-        if ($merchantClaimed) {
-            $merchantCtx = $baseCtx;
-            $merchantCtx['audience'] = 'merchant';
-            $merchantName = trim((string) ($merchant['name'] ?? $brand));
-            try {
-                usleep(400000);
-                $client->send([
-                    'to'         => $merchantEmail,
-                    'to_name'    => $merchantName !== '' ? $merchantName : $brand,
-                    'subject'    => 'Payment received — ' . $brand . ' — ' . $orderLabel,
-                    'html'       => PaymentSuccessEmailTemplate::renderHtml($merchantCtx),
-                    'text'       => PaymentSuccessEmailTemplate::renderText($merchantCtx),
-                    'from_email' => $fromEmail,
-                    'from_name'  => $fromName,
-                    'reply_to'   => $replyTo,
-                ]);
-                $this->markMerchantStatus($orderId, 'sent', null);
-            } catch (\Throwable $e) {
-                error_log('Payment success email (merchant) failed order ' . $orderId . ' (' . $trigger . '): ' . $e->getMessage());
-                $this->markMerchantStatus($orderId, 'failed', $e->getMessage());
-            }
+        if ($merchantNeeds) {
+            $this->sendMerchantSuccessEmail(
+                $orderId,
+                $trigger,
+                $client,
+                $merchantEmail,
+                $merchant,
+                $brand,
+                $orderLabel,
+                $fromEmail,
+                $fromName,
+                $replyTo,
+                $baseCtx,
+            );
         }
         } finally {
             $this->releaseEmailSendLock($orderId);
@@ -207,30 +193,116 @@ final class PaymentSuccessEmailService
     private static function normalizeEmailStatus(mixed $raw): string
     {
         $s = trim((string) $raw);
-        if ($s === '' || $s === 'sending') {
+        if ($s === '') {
             return 'none';
         }
 
         return $s;
     }
 
-    /**
-     * Reserve this recipient slot in DB before SMTP (stops PayFast IPN retries from spamming).
-     */
-    private function tryClaimEmailSlot(int $orderId, string $column): bool
-    {
-        if (!in_array($column, [self::PAYEE_STATUS_COLUMN, self::MERCHANT_STATUS_COLUMN], true)) {
-            return false;
+    private function sendPayeeSuccessEmail(
+        int $orderId,
+        string $trigger,
+        SmtpClient $client,
+        string $payeeEmail,
+        string $customerName,
+        string $brand,
+        string $fromEmail,
+        string $fromName,
+        ?string $replyTo,
+        array $baseCtx,
+    ): void {
+        if (!$this->acquireRecipientLock($orderId, 'payee')) {
+            return;
         }
 
-        $sql = 'UPDATE orders SET `' . $column . "` = 'sent', updated_at = NOW()
-                WHERE id = :id
-                  AND status_normalized = 'success'
-                  AND COALESCE(NULLIF(TRIM(`" . $column . "`), ''), 'none') IN ('none', 'failed')";
-        $stmt = $this->db->prepare($sql);
-        $stmt->execute([':id' => $orderId]);
+        try {
+            if ($this->recipientAlreadySent($orderId, self::PAYEE_STATUS_COLUMN)) {
+                return;
+            }
 
-        return $stmt->rowCount() === 1;
+            $payeeCtx = $baseCtx;
+            $payeeCtx['audience'] = 'payee';
+
+            $client->send([
+                'to'         => $payeeEmail,
+                'to_name'    => $customerName,
+                'subject'    => 'Payment successful — ' . $brand,
+                'html'       => PaymentSuccessEmailTemplate::renderHtml($payeeCtx),
+                'text'       => PaymentSuccessEmailTemplate::renderText($payeeCtx),
+                'from_email' => $fromEmail,
+                'from_name'  => $fromName,
+                'reply_to'   => $replyTo,
+            ]);
+            $this->markPayeeStatus($orderId, 'sent', null);
+        } catch (\Throwable $e) {
+            error_log('Payment success email (payee) failed order ' . $orderId . ' (' . $trigger . '): ' . $e->getMessage());
+            $this->markPayeeStatus($orderId, 'failed', $e->getMessage());
+        } finally {
+            $this->releaseRecipientLock($orderId, 'payee');
+        }
+    }
+
+    /**
+     * @param array<string, mixed>|null $merchant
+     * @param array<string, mixed> $baseCtx
+     */
+    private function sendMerchantSuccessEmail(
+        int $orderId,
+        string $trigger,
+        SmtpClient $client,
+        string $merchantEmail,
+        ?array $merchant,
+        string $brand,
+        string $orderLabel,
+        string $fromEmail,
+        string $fromName,
+        ?string $replyTo,
+        array $baseCtx,
+    ): void {
+        if (!$this->acquireRecipientLock($orderId, 'merchant')) {
+            return;
+        }
+
+        try {
+            if ($this->recipientAlreadySent($orderId, self::MERCHANT_STATUS_COLUMN)) {
+                return;
+            }
+
+            $merchantCtx = $baseCtx;
+            $merchantCtx['audience'] = 'merchant';
+            $merchantName = trim((string) ($merchant['name'] ?? $brand));
+
+            usleep(400000);
+
+            $client->send([
+                'to'         => $merchantEmail,
+                'to_name'    => $merchantName !== '' ? $merchantName : $brand,
+                'subject'    => 'Payment received — ' . $brand . ' — ' . $orderLabel,
+                'html'       => PaymentSuccessEmailTemplate::renderHtml($merchantCtx),
+                'text'       => PaymentSuccessEmailTemplate::renderText($merchantCtx),
+                'from_email' => $fromEmail,
+                'from_name'  => $fromName,
+                'reply_to'   => $replyTo,
+            ]);
+            $this->markMerchantStatus($orderId, 'sent', null);
+        } catch (\Throwable $e) {
+            error_log('Payment success email (merchant) failed order ' . $orderId . ' (' . $trigger . '): ' . $e->getMessage());
+            $this->markMerchantStatus($orderId, 'failed', $e->getMessage());
+        } finally {
+            $this->releaseRecipientLock($orderId, 'merchant');
+        }
+    }
+
+    private function recipientAlreadySent(int $orderId, string $column): bool
+    {
+        $stmt = $this->db->prepare(
+            'SELECT `' . $column . '` AS st FROM orders WHERE id = :id LIMIT 1'
+        );
+        $stmt->execute([':id' => $orderId]);
+        $st = self::normalizeEmailStatus($stmt->fetchColumn());
+
+        return in_array($st, ['sent', 'skipped'], true);
     }
 
     private function acquireEmailSendLock(int $orderId): bool
@@ -240,6 +312,22 @@ final class PaymentSuccessEmailService
         $stmt->execute([':name' => $name]);
 
         return (int) $stmt->fetchColumn() === 1;
+    }
+
+    private function acquireRecipientLock(int $orderId, string $recipient): bool
+    {
+        $name = 'gw_order_email_' . $recipient . '_' . $orderId;
+        $stmt = $this->db->prepare('SELECT GET_LOCK(:name, 12)');
+        $stmt->execute([':name' => $name]);
+
+        return (int) $stmt->fetchColumn() === 1;
+    }
+
+    private function releaseRecipientLock(int $orderId, string $recipient): void
+    {
+        $name = 'gw_order_email_' . $recipient . '_' . $orderId;
+        $stmt = $this->db->prepare('SELECT RELEASE_LOCK(:name)');
+        $stmt->execute([':name' => $name]);
     }
 
     private function releaseEmailSendLock(int $orderId): void
