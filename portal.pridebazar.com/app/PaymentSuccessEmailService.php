@@ -11,6 +11,9 @@ use PDO;
  */
 final class PaymentSuccessEmailService
 {
+    private const PAYEE_STATUS_COLUMN = 'payment_success_email_status';
+    private const MERCHANT_STATUS_COLUMN = 'payment_success_email_merchant_status';
+
     private PDO $db;
     private OrderManager $orders;
     private GatewaySettingsManager $settings;
@@ -69,7 +72,6 @@ final class PaymentSuccessEmailService
         }
 
         try {
-            $this->repairStuckEmailStatusColumns($orderId);
             $order = $this->orders->getById($orderId);
             if (!$order) {
                 return;
@@ -84,13 +86,21 @@ final class PaymentSuccessEmailService
                 return;
             }
 
+            // One row update per recipient — survives duplicate IPN/return without relying on mark after SMTP.
+            $payeeClaimed = $payeeNeeds && $this->tryClaimEmailSlot($orderId, self::PAYEE_STATUS_COLUMN);
+            $merchantClaimed = $merchantNeeds && $this->tryClaimEmailSlot($orderId, self::MERCHANT_STATUS_COLUMN);
+
+            if (!$payeeClaimed && !$merchantClaimed) {
+                return;
+            }
+
             try {
                 $smtp = $this->settings->getSmtpRuntimeConfig();
             } catch (\Throwable $e) {
-                if ($payeeNeeds) {
+                if ($payeeClaimed) {
                     $this->markPayeeStatus($orderId, 'failed', $e->getMessage());
                 }
-                if ($merchantNeeds) {
+                if ($merchantClaimed) {
                     $this->markMerchantStatus($orderId, 'failed', $e->getMessage());
                 }
 
@@ -146,7 +156,7 @@ final class PaymentSuccessEmailService
         $fromName = $smtp['from_name'] !== '' ? $smtp['from_name'] : $brand;
         $replyTo = $smtp['reply_to'] !== '' ? $smtp['reply_to'] : null;
 
-        if ($payeeNeeds) {
+        if ($payeeClaimed) {
             $payeeCtx = $baseCtx;
             $payeeCtx['audience'] = 'payee';
             try {
@@ -167,7 +177,7 @@ final class PaymentSuccessEmailService
             }
         }
 
-        if ($merchantNeeds) {
+        if ($merchantClaimed) {
             $merchantCtx = $baseCtx;
             $merchantCtx['audience'] = 'merchant';
             $merchantName = trim((string) ($merchant['name'] ?? $brand));
@@ -202,6 +212,25 @@ final class PaymentSuccessEmailService
         }
 
         return $s;
+    }
+
+    /**
+     * Reserve this recipient slot in DB before SMTP (stops PayFast IPN retries from spamming).
+     */
+    private function tryClaimEmailSlot(int $orderId, string $column): bool
+    {
+        if (!in_array($column, [self::PAYEE_STATUS_COLUMN, self::MERCHANT_STATUS_COLUMN], true)) {
+            return false;
+        }
+
+        $sql = 'UPDATE orders SET `' . $column . "` = 'sent', updated_at = NOW()
+                WHERE id = :id
+                  AND status_normalized = 'success'
+                  AND COALESCE(NULLIF(TRIM(`" . $column . "`), ''), 'none') IN ('none', 'failed')";
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute([':id' => $orderId]);
+
+        return $stmt->rowCount() === 1;
     }
 
     private function acquireEmailSendLock(int $orderId): bool
@@ -266,40 +295,18 @@ final class PaymentSuccessEmailService
 
     private function markMerchantStatus(int $orderId, string $status, ?string $error): void
     {
-        if (!$this->merchantEmailColumnExists()) {
-            return;
-        }
         $stmt = $this->db->prepare(
             'UPDATE orders SET
                 payment_success_email_merchant_status = :st,
-                payment_success_email_error = CASE
-                    WHEN :st2 = \'sent\' THEN NULL
-                    WHEN :err IS NOT NULL AND :err != \'\' THEN :err
-                    ELSE payment_success_email_error
-                END,
+                payment_success_email_error = COALESCE(:err, payment_success_email_error),
                 updated_at = NOW()
              WHERE id = :id'
         );
         $stmt->execute([
             ':st'  => $status,
-            ':st2' => $status,
             ':err' => $error !== null ? substr('Merchant: ' . $error, 0, 500) : null,
             ':id'  => $orderId,
         ]);
-    }
-
-    private function merchantEmailColumnExists(): bool
-    {
-        static $exists = null;
-        if ($exists !== null) {
-            return $exists;
-        }
-        $stmt = $this->db->query(
-            "SHOW COLUMNS FROM orders LIKE 'payment_success_email_merchant_status'"
-        );
-        $exists = $stmt !== false && $stmt->fetch() !== false;
-
-        return $exists;
     }
 
     /**
