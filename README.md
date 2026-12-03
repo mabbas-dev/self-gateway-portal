@@ -1,50 +1,36 @@
 # self-gateway-portal
 
-Production-only repository for **Pride Bazar Gateway**.
-
-## Contents
+## Production (GitHub + Hostinger)
 
 ```
 README.md
-api.pridebazar.com/      → upload to API public_html
-portal.pridebazar.com/   → upload to portal public_html
+api.pridebazar.com/      → API public_html
+portal.pridebazar.com/   → portal public_html
 ```
 
-No other folders are published here. Full source (`app/`, `views/`, `deploy/`, etc.) stays on your **local machine only**.
+Clone this repo → upload those two folders. Add `config/production.env.php` on the server (not in git).
 
----
+## Local machine (same layout + dev source)
 
-## Upload (Hostinger)
+```
+README.md
+api.pridebazar.com/      ← build output / upload
+portal.pridebazar.com/   ← build output / upload
+development/             ← all PHP source (not on GitHub)
+```
 
-| Local folder | Remote path |
-|--------------|-------------|
-| `api.pridebazar.com/*` | `domains/api.pridebazar.com/public_html/` |
-| `portal.pridebazar.com/*` | `domains/portal.pridebazar.com/public_html/` |
+| Path | Role |
+|------|------|
+| `development/app/`, `views/`, `user-login/`, … | Edit code |
+| `development/deploy/build-bundles.sh` | Refresh `api.*` and `portal.*` folders |
+| `development/docs/` | Internal setup notes |
 
-On each host, create **`config/production.env.php`** (secrets — not in git).
-
-**Cron** (API, every 5 min):
+**Cron (production API host):**
 
 ```bash
 php .../public_html/cron/merchant-callback-retry.php
 ```
 
----
+**APIs:** `POST …/api/v1/payments`, `POST …/api/v1/payments/status`
 
-## APIs
-
-- `POST https://api.pridebazar.com/api/v1/payments`
-- `POST https://api.pridebazar.com/api/v1/payments/status`
-- Merchant docs: `https://portal.pridebazar.com/developer`
-
----
-
-## Update workflow (your PC)
-
-1. Edit code in your **local full project** (not in this GitHub repo).
-2. Run `deploy/build-bundles.sh` locally.
-3. Copy refreshed `api.pridebazar.com/` + `portal.pridebazar.com/` here and `git push`.
-
-```bash
-git clone https://github.com/mabbas-dev/self-gateway-portal.git
-```
+See `development/README.md` for local XAMPP steps.
