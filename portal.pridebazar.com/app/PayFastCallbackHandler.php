@@ -338,12 +338,26 @@ class PayFastCallbackHandler
      */
     private function resolveOrder(array $payload): ?array
     {
-        $basket = trim((string)($payload['basket_id'] ?? $payload['merchant_reference_id'] ?? ''));
-        if ($basket === '') {
-            return null;
+        $candidates = [
+            $payload['basket_id'] ?? null,
+            $payload['BASKET_ID'] ?? null,
+            $payload['merchant_reference_id'] ?? null,
+            $payload['client_order_id'] ?? null,
+            $payload['bill_number'] ?? null,
+            $payload['BillNumber'] ?? null,
+        ];
+        foreach ($candidates as $key) {
+            $lookup = trim((string) $key);
+            if ($lookup === '') {
+                continue;
+            }
+            $order = $this->orders->findOrderByLookup($lookup);
+            if ($order !== null) {
+                return $order;
+            }
         }
 
-        return $this->orders->findOrderByLookup($basket);
+        return null;
     }
 
     /**
