@@ -9,20 +9,7 @@ require __DIR__ . '/../layout/header.php';
 ?>
 
 <div class="min-h-screen flex flex-col justify-center py-12 px-4 sm:px-6 lg:px-8 bg-[#fafafa]">
-    <!-- Top Minimalist Mark -->
-    <div class="sm:mx-auto sm:w-full sm:max-w-md text-center">
-        <div class="inline-flex items-center justify-center w-10 h-10 rounded-lg bg-slate-900 text-white font-semibold text-sm tracking-widest shadow-sm mb-4">
-            G
-        </div>
-        <h1 class="text-2xl font-semibold tracking-tight text-slate-900">
-            Sign in to Console
-        </h1>
-        <p class="mt-2 text-sm text-slate-600">
-            Secure administrative control panel
-        </p>
-    </div>
-
-    <div class="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
+    <div class="sm:mx-auto sm:w-full sm:max-w-md">
         <!-- Main Minimalist Card -->
         <div class="bg-white py-8 px-6 shadow-sm border border-slate-200 rounded-xl sm:px-10">
 
