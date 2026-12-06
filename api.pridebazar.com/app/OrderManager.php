@@ -182,6 +182,149 @@ class OrderManager
         return $row ?: null;
     }
 
+    public function expireStalePendingOrders(int $limit = 50): int
+    {
+        $limit = max(1, min(500, $limit));
+        $this->reconcileStaleVerifiedOrders($limit);
+
+        $stmt = $this->db->prepare(
+            "SELECT id FROM orders
+             WHERE status_normalized = 'pending_gateway'
+               AND link_given = 1
+               AND created_at <= DATE_SUB(NOW(), INTERVAL 30 MINUTE)
+               AND COALESCE(payfast_ipn_verified, 0) = 0
+               AND COALESCE(payfast_return_verified, 0) = 0
+             ORDER BY created_at ASC
+             LIMIT :lim"
+        );
+        $stmt->bindValue(':lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+        $orderIds = $stmt->fetchAll(PDO::FETCH_COLUMN);
+        $expired = 0;
+        $callbacks = new MerchantCallbackDispatcher();
+
+        foreach ($orderIds as $orderId) {
+            $update = $this->db->prepare(
+                "UPDATE orders SET status_normalized = 'failed',
+                    err_msg = COALESCE(NULLIF(err_msg, ''), 'Payment timed out after 30 minutes without a verified PayFast result.'),
+                    updated_at = NOW()
+                 WHERE id = :id
+                   AND status_normalized = 'pending_gateway'
+                   AND link_given = 1
+                   AND created_at <= DATE_SUB(NOW(), INTERVAL 30 MINUTE)
+                   AND COALESCE(payfast_ipn_verified, 0) = 0
+                   AND COALESCE(payfast_return_verified, 0) = 0"
+            );
+            $update->execute([':id' => (int)$orderId]);
+            if ($update->rowCount() !== 1) {
+                continue;
+            }
+
+            $expired++;
+            try {
+                $callbacks->queueAfterPayment((int)$orderId);
+            } catch (\Throwable $e) {
+                error_log('queueAfterPayment after pending-order expiry failed for order ' . (int)$orderId . ': ' . $e->getMessage());
+            }
+        }
+
+        return $expired;
+    }
+
+    /**
+     * Recover old verified callbacks with the current status rules before expiring unpaid orders.
+     */
+    private function reconcileStaleVerifiedOrders(int $limit): void
+    {
+        $stmt = $this->db->prepare(
+            "SELECT id, link_given, payfast_ipn_verified, payfast_ipn_raw_json,
+                    payfast_return_verified, payfast_return_raw_json
+             FROM orders
+             WHERE status_normalized = 'pending_gateway'
+               AND created_at <= DATE_SUB(NOW(), INTERVAL 30 MINUTE)
+               AND (payfast_ipn_verified = 1 OR payfast_return_verified = 1)
+             ORDER BY created_at ASC
+             LIMIT :lim"
+        );
+        $stmt->bindValue(':lim', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+        $orders = $stmt->fetchAll();
+
+        foreach ($orders as $order) {
+            $sources = [
+                [
+                    'channel' => 'ipn',
+                    'verified' => (int)$order['payfast_ipn_verified'] === 1,
+                    'raw' => $order['payfast_ipn_raw_json'],
+                ],
+                [
+                    'channel' => 'return',
+                    'verified' => (int)$order['payfast_return_verified'] === 1,
+                    'raw' => $order['payfast_return_raw_json'],
+                ],
+            ];
+
+            foreach ($sources as $source) {
+                if (!$source['verified'] || !is_string($source['raw']) || $source['raw'] === '') {
+                    continue;
+                }
+
+                $payload = json_decode($source['raw'], true);
+                if (!is_array($payload)) {
+                    continue;
+                }
+
+                $status = self::normalizeStatusFromCallback($payload, (int)$order['link_given']);
+                if (!in_array($status, ['success', 'failed'], true)) {
+                    continue;
+                }
+
+                if ($source['channel'] === 'ipn') {
+                    $update = $this->db->prepare(
+                        "UPDATE orders SET status_normalized = :status,
+                            payfast_ipn_status = :channel_status,
+                            payfast_status_updated_via = 'ipn',
+                            raw_callback_json = :raw,
+                            updated_at = NOW()
+                         WHERE id = :id AND status_normalized = 'pending_gateway'
+                           AND created_at <= DATE_SUB(NOW(), INTERVAL 30 MINUTE)
+                           AND payfast_ipn_verified = 1"
+                    );
+                } else {
+                    $update = $this->db->prepare(
+                        "UPDATE orders SET status_normalized = :status,
+                            payfast_return_status = :channel_status,
+                            payfast_status_updated_via = 'return',
+                            raw_callback_json = :raw,
+                            updated_at = NOW()
+                         WHERE id = :id AND status_normalized = 'pending_gateway'
+                           AND created_at <= DATE_SUB(NOW(), INTERVAL 30 MINUTE)
+                           AND payfast_return_verified = 1"
+                    );
+                }
+                $update->execute([
+                    ':status' => $status,
+                    ':channel_status' => $status,
+                    ':raw' => $source['raw'],
+                    ':id' => (int)$order['id'],
+                ]);
+                if ($update->rowCount() !== 1) {
+                    break;
+                }
+
+                try {
+                    (new MerchantCallbackDispatcher())->queueAfterPayment((int)$order['id']);
+                } catch (\Throwable $e) {
+                    error_log('queueAfterPayment after verified-order recovery failed for order ' . (int)$order['id'] . ': ' . $e->getMessage());
+                }
+                if ($status === 'success') {
+                    (new PaymentSuccessEmailService())->sendIfEligible((int)$order['id'], $source['channel']);
+                }
+                break;
+            }
+        }
+    }
+
     /**
      * Admin manual status correction for stuck gateway orders.
      *
@@ -308,7 +451,10 @@ class OrderManager
         $errMsg = strtoupper(trim((string)($payload['err_msg'] ?? '')));
 
         $txnOk = in_array($txnStatus, ['SUCCESS', 'S', 'COMPLETED'], true);
-        $errMsgOk = $errMsg !== '' && (str_contains($errMsg, 'SUCCESS') || $errMsg === 'OK');
+        $errMsgOk = $errMsg !== '' && (
+            str_contains($errMsg, 'SUCCESS')
+            || in_array($errMsg, ['OK', 'PROCESSED OK'], true)
+        );
 
         if ($errCode === '000' && ($txnOk || ($txnStatus === '' && $errMsgOk))) {
             return 'success';

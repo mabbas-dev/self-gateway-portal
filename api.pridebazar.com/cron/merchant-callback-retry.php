@@ -19,8 +19,10 @@ require_once dirname(__DIR__) . '/app/OrderManager.php';
 require_once dirname(__DIR__) . '/app/MerchantCallbackDispatcher.php';
 
 use App\MerchantCallbackDispatcher;
+use App\OrderManager;
 
+$expired = (new OrderManager())->expireStalePendingOrders(50);
 $dispatcher = new MerchantCallbackDispatcher();
 $count = $dispatcher->processDueRetries(50);
 
-echo '[' . date('Y-m-d H:i:s') . "] Processed {$count} callback retry job(s).\n";
+echo '[' . date('Y-m-d H:i:s') . "] Expired {$expired} stale pending payment(s); processed {$count} callback retry job(s).\n";
