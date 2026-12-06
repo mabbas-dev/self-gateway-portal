@@ -15,8 +15,12 @@ date_default_timezone_set('Asia/Karachi');
 
 require_once dirname(__DIR__) . '/config/security.php';
 require_once dirname(__DIR__) . '/app/Database.php';
+require_once dirname(__DIR__) . '/app/GatewaySettingsManager.php';
 require_once dirname(__DIR__) . '/app/OrderManager.php';
 require_once dirname(__DIR__) . '/app/MerchantCallbackDispatcher.php';
+require_once dirname(__DIR__) . '/app/SmtpClient.php';
+require_once dirname(__DIR__) . '/app/PaymentSuccessEmailTemplate.php';
+require_once dirname(__DIR__) . '/app/PaymentSuccessEmailService.php';
 
 use App\MerchantCallbackDispatcher;
 use App\OrderManager;
